@@ -309,17 +309,21 @@ const _BARY_WEIGHTS = ntuple(
     return L
 end
 
-# Evaluate Lagrange interpolant through (thetas[j], values[j]) at scalar xi.
-# thetas are scalars, values can be arrays. Out-of-place (allocating).
+# Use the Lagrange partition of unity in difference form. After a restart,
+# widely different accepted steps can give large opposite basis weights.
+# Multiplying them by the whole state loses digits even for constant history.
 function _eval_lagrange_oop(xi, thetas, values, n)
-    L1 = _lagrange_basis_scalar(xi, 1, thetas, n)
-    out = values[1] isa Number ? L1 * values[1] : @.. L1 * values[1]
-    for j in 2:n
+    anchor = values[1]
+    n == 1 && return copy(anchor)
+    L2 = _lagrange_basis_scalar(xi, 2, thetas, n)
+    out = anchor isa Number ? anchor + L2 * (values[2] - anchor) :
+        @.. anchor + L2 * (values[2] - anchor)
+    for j in 3:n
         Lj = _lagrange_basis_scalar(xi, j, thetas, n)
-        if values[1] isa Number
-            out += Lj * values[j]
+        if anchor isa Number
+            out += Lj * (values[j] - anchor)
         else
-            out = @.. out + Lj * values[j]
+            out = @.. out + Lj * (values[j] - anchor)
         end
     end
     return out
@@ -327,11 +331,11 @@ end
 
 # In-place variant: overwrites `out`.
 function _eval_lagrange_iip!(out, xi, thetas, values, n)
-    L1 = _lagrange_basis_scalar(xi, 1, thetas, n)
-    @.. broadcast = false out = L1 * values[1]
+    anchor = values[1]
+    copyto!(out, anchor)
     for j in 2:n
         Lj = _lagrange_basis_scalar(xi, j, thetas, n)
-        @.. broadcast = false out = out + Lj * values[j]
+        @.. broadcast = false out = out + Lj * (values[j] - anchor)
     end
     return out
 end

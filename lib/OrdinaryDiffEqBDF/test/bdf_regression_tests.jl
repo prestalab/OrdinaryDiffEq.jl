@@ -393,3 +393,32 @@ end
         @test sol.u[end] ≈ exact rtol = 1.0e-8
     end
 end
+
+@testset "FBDF history interpolation preserves the state offset" begin
+    nodes = [0.0, -0.008144, -0.008687]
+    offset = 0.00213
+    samples = [offset + 0.015 * x - 0.001 * x^2 for x in nodes]
+    history = [[offset, y] for y in samples]
+    for x in (-1.0, 0.0, 1.0)
+        ref, radius = setprecision(256) do
+            weights = [
+                prod(
+                    (BigFloat(x) - BigFloat(nodes[m])) / (BigFloat(nodes[j]) - BigFloat(nodes[m]))
+                        for m in 1:3 if m != j
+                ) for j in 1:3
+            ]
+            terms = weights .* (BigFloat.(samples) .- BigFloat(samples[1]))
+            BigFloat(samples[1]) + sum(terms), abs(BigFloat(samples[1])) + sum(abs, terms)
+        end
+        scalar = OrdinaryDiffEqBDF._eval_lagrange_oop(x, nodes, samples, 3)
+        oop = OrdinaryDiffEqBDF._eval_lagrange_oop(x, nodes, history, 3)
+        iip = OrdinaryDiffEqBDF._eval_lagrange_iip!(zeros(2), x, nodes, history, 3)
+        @test oop[1] == iip[1] == offset
+        # Bound roundoff by the translated sum's magnitude, not the potentially
+        # tiny result of cancelling its extrapolation terms.
+        atol = Float64(8eps(Float64) * radius)
+        @test scalar ≈ Float64(ref) atol = atol rtol = 0
+        @test oop[2] ≈ Float64(ref) atol = atol rtol = 0
+        @test iip[2] ≈ Float64(ref) atol = atol rtol = 0
+    end
+end
