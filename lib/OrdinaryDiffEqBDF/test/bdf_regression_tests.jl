@@ -370,3 +370,26 @@ end
         @test cache.ts[1] == integrator.t
     end
 end
+
+# Regression mechanism from SciML/OrdinaryDiffEq.jl#4939. The Core clock
+# preparation already aligns both FBDF paths; no local dt swap is needed.
+@testset "FBDF is consistent at a large clock origin (#4909)" begin
+    λ = 1.0e4
+    f!(du, u, p, t) = (du[1] = -λ * (u[1] - cos(t - p)); du[2] = cos(t - p) - u[2] + u[1]; nothing)
+    f(u, p, t) = [-λ * (u[1] - cos(t - p)), cos(t - p) - u[2] + u[1]]
+    a = (2λ^2 + 1) / (λ^2 + 1)
+    b = λ / (λ^2 + 1)
+    c = 1 / ((λ^2 + 1) * (1 - λ))
+    exact = [
+        (λ^2 * cos(1) + λ * sin(1) + exp(-λ)) / (λ^2 + 1),
+        (a - b) / 2 * (cos(1) - exp(-1)) + (a + b) / 2 * sin(1) + c * (exp(-λ) - exp(-1)),
+    ]
+    for rhs in (f!, f), t0 in (0.0, 1.0e6)
+        sol = solve(
+            ODEProblem(rhs, [1.0, 0.0], (t0, t0 + 1), t0), FBDF();
+            reltol = 1.0e-10, abstol = 1.0e-12
+        )
+        @test sol.retcode == ReturnCode.Success
+        @test sol.u[end] ≈ exact rtol = 1.0e-8
+    end
+end
