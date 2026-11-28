@@ -296,9 +296,7 @@ const _BARY_WEIGHTS = ntuple(
     n -> ntuple(j -> (-1)^(j - 1) * sinpi((2j - 1) / (2n)), n), 6
 )
 
-# Evaluate Lagrange basis L_j(xi) for *actual* (variable) theta nodes.
-# All arguments are scalars. Used only in calck/addsteps to resample
-# the original interpolant at fixed Chebyshev reference nodes.
+# Scalar Lagrange basis at a query in the normalized history coordinates.
 @inline function _lagrange_basis_scalar(xi, j, thetas, n)
     theta_j = thetas[j]
     L = one(xi)
@@ -309,33 +307,61 @@ const _BARY_WEIGHTS = ntuple(
     return L
 end
 
-# Use the Lagrange partition of unity in difference form. After a restart,
-# widely different accepted steps can give large opposite basis weights.
-# Multiplying them by the whole state loses digits even for constant history.
+# FBDF and DFBDF store a polynomial through at most six history samples.
+@inline _history_basis(xi, thetas, n) =
+    ntuple(j -> j <= n ? _lagrange_basis_scalar(xi, j, thetas, n) : zero(xi), Val(6))
+
+# Use difference form if the weights can amplify roundoff by over a quarter
+# of the working precision in bits. This avoids multiplying a large common
+# state offset by nearly cancelling weights. Smaller weights use the direct
+# polynomial sum, which also avoids subtracting a large value from a small one.
+@inline _center_history(xi, basis) = sum(abs, basis) > inv(sqrt(sqrt(eps(one(xi)))))
+
 function _eval_lagrange_oop(xi, thetas, values, n)
+    basis = _history_basis(xi, thetas, n)
     anchor = values[1]
-    n == 1 && return copy(anchor)
-    L2 = _lagrange_basis_scalar(xi, 2, thetas, n)
-    out = anchor isa Number ? anchor + L2 * (values[2] - anchor) :
-        @.. anchor + L2 * (values[2] - anchor)
-    for j in 3:n
-        Lj = _lagrange_basis_scalar(xi, j, thetas, n)
-        if anchor isa Number
-            out += Lj * (values[j] - anchor)
-        else
-            out = @.. out + Lj * (values[j] - anchor)
+    if _center_history(xi, basis)
+        out = anchor isa Number ? anchor + basis[2] * (values[2] - anchor) :
+            @.. anchor + basis[2] * (values[2] - anchor)
+        for j in 3:n
+            Lj = basis[j]
+            if anchor isa Number
+                out += Lj * (values[j] - anchor)
+            else
+                out = @.. out + Lj * (values[j] - anchor)
+            end
+        end
+    else
+        L1 = basis[1]
+        out = anchor isa Number ? L1 * anchor : @.. L1 * anchor
+        for j in 2:n
+            Lj = basis[j]
+            if anchor isa Number
+                out += Lj * values[j]
+            else
+                out = @.. out + Lj * values[j]
+            end
         end
     end
     return out
 end
 
-# In-place variant: overwrites `out`.
 function _eval_lagrange_iip!(out, xi, thetas, values, n)
+    basis = _history_basis(xi, thetas, n)
     anchor = values[1]
-    copyto!(out, anchor)
-    for j in 2:n
-        Lj = _lagrange_basis_scalar(xi, j, thetas, n)
-        @.. broadcast = false out = out + Lj * (values[j] - anchor)
+    if _center_history(xi, basis)
+        copyto!(out, anchor)
+        for j in 2:n
+            Lj = basis[j]
+            @.. broadcast = false out = out + Lj * (values[j] - anchor)
+        end
+    else
+        L1 = basis[1]
+        @.. broadcast = false out = L1 * anchor
+        for j in 2:n
+            Lj = basis[j]
+            @.. broadcast = false out = out + Lj * values[j]
+        end
     end
     return out
 end
@@ -403,14 +429,16 @@ function _resample_at_chebyshev_direct_iip!(k, u, u_history, thetas, n)
     return
 end
 
+# Do not multiply a large constant offset by signed stencil weights: only
+# changes in the samples enter a derivative of positive order.
 function estimate_terk!(integrator, cache, k, ::Val{max_order}) where {max_order}
-    #calculate hᵏ⁻¹yᵏ⁻¹
     (; ts_tmp, terk_tmp, u_history, fd_weights) = cache
     (; t, dt, u) = integrator
+    k == 1 && return copyto!(terk_tmp, u)
     calc_finite_difference_weights!(fd_weights, ts_tmp, t + dt, k - 1)
-    @.. broadcast = false terk_tmp = fd_weights[1, k] * u
-    for i in 2:k
-        @.. broadcast = false terk_tmp += fd_weights[i, k] * u_history[i - 1]
+    @.. broadcast = false terk_tmp = fd_weights[2, k] * (u_history[1] - u)
+    for i in 3:k
+        @.. broadcast = false terk_tmp += fd_weights[i, k] * (u_history[i - 1] - u)
     end
     return @.. broadcast = false terk_tmp *= abs(dt^(k - 1))
 end
@@ -418,27 +446,25 @@ end
 function estimate_terk(integrator, cache, k, ::Val{max_order}, u) where {max_order}
     (; ts_tmp, u_history, fd_weights) = cache
     (; t, dt) = integrator
+    k == 1 && return copy(u)
     calc_finite_difference_weights!(fd_weights, ts_tmp, t + dt, k - 1)
-    terk = @.. broadcast = false fd_weights[1, k] * u
-    #@show terk,fd_weights[1,k+1]
+    terk = @.. broadcast = false fd_weights[2, k] * (u_history[1] - u)
     if u isa Number
-        for i in 2:k
-            terk += fd_weights[i, k] * u_history[i - 1]
+        for i in 3:k
+            terk += fd_weights[i, k] * (u_history[i - 1] - u)
         end
-        terk *= abs(dt^(k - 1))
-    else
-        if ArrayInterface.ismutable(terk)
-            for i in 2:k
-                @.. broadcast = false terk += fd_weights[i, k] * u_history[i - 1]
-            end
-        else
-            for i in 2:k
-                terk = @. terk + fd_weights[i, k] * u_history[i - 1]
-            end
-        end
-        terk = @.. broadcast = false terk * abs(dt^(k - 1))
+        return terk * abs(dt^(k - 1))
     end
-    return terk
+    if ArrayInterface.ismutable(terk)
+        for i in 3:k
+            @.. broadcast = false terk += fd_weights[i, k] * (u_history[i - 1] - u)
+        end
+    else
+        for i in 3:k
+            terk = @. terk + fd_weights[i, k] * (u_history[i - 1] - u)
+        end
+    end
+    return @.. broadcast = false terk * abs(dt^(k - 1))
 end
 
 # Divided-difference filters and residual estimates (DeCaria et al., arXiv:1810.06670).

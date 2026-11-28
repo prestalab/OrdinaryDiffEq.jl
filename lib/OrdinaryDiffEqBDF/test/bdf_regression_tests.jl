@@ -422,3 +422,23 @@ end
         @test iip[2] ≈ Float64(ref) atol = atol rtol = 0
     end
 end
+
+@testset "FBDF order indicator isolates changes from a constant offset" begin
+    f(u, p, t) = zero(u)
+    f!(du, u, p, t) = fill!(du, 0)
+    times = [1.0, 0.5, 0.4375, 0.25, 0.0625]
+    y(t) = [1.0e16, 1.0 + t^4]
+    for rhs in (f!, f)
+        integ = init(ODEProblem(rhs, y(1.0), (0.5, 1.5)), FBDF(); dt = 0.5)
+        cache = integ.cache
+        cache.ts_tmp[1:5] .= times
+        for i in 2:5
+            cache.u_history[i - 1] .= y(times[i])
+        end
+        indicator = rhs === f! ?
+            OrdinaryDiffEqBDF.estimate_terk!(integ, cache, 5, Val(5)) :
+            OrdinaryDiffEqBDF.estimate_terk(integ, cache, 5, Val(5), y(1.0))
+        @test indicator[1] == 0.0
+        @test indicator[2] ≈ 24 * 0.5^4 rtol = 1e-12
+    end
+end
