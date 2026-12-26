@@ -1304,6 +1304,7 @@ function _solve_loop!(integrator::ODEIntegrator)
                 return false
             end
 
+            _prepare_clock_step!(integrator) || return false
             clear_singular_stepfail!(integrator)
             step_completed = if integrator.next_step_tstop
                 handle_tstop_step!(integrator)

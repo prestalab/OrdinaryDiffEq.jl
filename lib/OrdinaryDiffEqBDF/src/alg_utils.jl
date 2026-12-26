@@ -1,3 +1,7 @@
+# At a binade boundary the next representable time can be less than eps(t)
+# away. Do not replace the previous accepted interval in these recurrences.
+OrdinaryDiffEqCore._clock_only_adjacent_stop(::Union{ABDF2, QNDF2}) = true
+
 alg_extrapolates(alg::ABDF2) = true
 alg_extrapolates(alg::SBDF) = true
 alg_extrapolates(alg::MEBDF2) = true

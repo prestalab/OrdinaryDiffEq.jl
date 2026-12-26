@@ -336,6 +336,114 @@ end
     end
 end
 
+@testset "FBDF retains resolvable history after a tiny accepted interval" begin
+    for direction in (-1.0, 1.0), inplace in (false, true)
+        origin = 3599.0
+        f(u, p, t) = -u
+        f!(du, u, p, t) = (du .= -u)
+        problem = inplace ? ODEProblem(f!, [1.0], (origin, origin + direction)) :
+            ODEProblem(f, 1.0, (origin, origin + direction))
+        integrator = init(problem, FBDF(); abstol = 1e-13, reltol = 1e-7)
+        cache = integrator.cache
+        integrator.derivative_discontinuity = false
+        cache.iters_from_event = 5
+        cache.consfailcnt = 0
+        cache.order = 3
+        integrator.dt = direction * 0.002
+        near = direction > 0 ? prevfloat(prevfloat(origin)) : nextfloat(nextfloat(origin))
+        cache.ts[1] = near
+        for j in 2:length(cache.ts)
+            cache.ts[j] = origin - direction * 0.2 * (j - 1)
+        end
+        old_times = copy(cache.ts)
+        old_history = deepcopy(cache.u_history)
+        OrdinaryDiffEqBDF.reinitFBDF!(integrator, cache)
+        @test cache.ts[1] == origin
+        @test cache.ts[2:end] == old_times[2:end]
+        @test cache.u_history[1] == integrator.uprev
+        @test cache.u_history[2:end] == old_history[2:end]
+        once = copy(cache.ts)
+        OrdinaryDiffEqBDF.reinitFBDF!(integrator, cache)
+        @test cache.ts == once
+        integrator.t = origin + direction * 0.01
+        OrdinaryDiffEqBDF.reinitFBDF!(integrator, cache)
+        @test cache.ts[2] == origin
+        @test cache.ts[1] == integrator.t
+    end
+end
+
+# Regression mechanism from SciML/OrdinaryDiffEq.jl#4939. The Core clock
+# preparation already aligns both FBDF paths; no local dt swap is needed.
+@testset "FBDF is consistent at a large clock origin (#4909)" begin
+    λ = 1.0e4
+    f!(du, u, p, t) = (du[1] = -λ * (u[1] - cos(t - p)); du[2] = cos(t - p) - u[2] + u[1]; nothing)
+    f(u, p, t) = [-λ * (u[1] - cos(t - p)), cos(t - p) - u[2] + u[1]]
+    a = (2λ^2 + 1) / (λ^2 + 1)
+    b = λ / (λ^2 + 1)
+    c = 1 / ((λ^2 + 1) * (1 - λ))
+    exact = [
+        (λ^2 * cos(1) + λ * sin(1) + exp(-λ)) / (λ^2 + 1),
+        (a - b) / 2 * (cos(1) - exp(-1)) + (a + b) / 2 * sin(1) + c * (exp(-λ) - exp(-1)),
+    ]
+    for rhs in (f!, f), t0 in (0.0, 1.0e6)
+        sol = solve(
+            ODEProblem(rhs, [1.0, 0.0], (t0, t0 + 1), t0), FBDF();
+            reltol = 1.0e-10, abstol = 1.0e-12
+        )
+        @test sol.retcode == ReturnCode.Success
+        @test sol.u[end] ≈ exact rtol = 1.0e-8
+    end
+end
+
+@testset "FBDF history interpolation preserves the state offset" begin
+    nodes = [0.0, -0.008144, -0.008687]
+    offset = 0.00213
+    samples = [offset + 0.015 * x - 0.001 * x^2 for x in nodes]
+    history = [[offset, y] for y in samples]
+    for x in (-1.0, 0.0, 1.0)
+        ref, radius = setprecision(256) do
+            weights = [
+                prod(
+                    (BigFloat(x) - BigFloat(nodes[m])) / (BigFloat(nodes[j]) - BigFloat(nodes[m]))
+                        for m in 1:3 if m != j
+                ) for j in 1:3
+            ]
+            terms = weights .* (BigFloat.(samples) .- BigFloat(samples[1]))
+            BigFloat(samples[1]) + sum(terms), abs(BigFloat(samples[1])) + sum(abs, terms)
+        end
+        scalar = OrdinaryDiffEqBDF._eval_lagrange_oop(x, nodes, samples, 3)
+        oop = OrdinaryDiffEqBDF._eval_lagrange_oop(x, nodes, history, 3)
+        iip = OrdinaryDiffEqBDF._eval_lagrange_iip!(zeros(2), x, nodes, history, 3)
+        @test oop[1] == iip[1] == offset
+        # Bound roundoff by the translated sum's magnitude, not the potentially
+        # tiny result of cancelling its extrapolation terms.
+        atol = Float64(8eps(Float64) * radius)
+        @test scalar ≈ Float64(ref) atol = atol rtol = 0
+        @test oop[2] ≈ Float64(ref) atol = atol rtol = 0
+        @test iip[2] ≈ Float64(ref) atol = atol rtol = 0
+    end
+end
+
+@testset "FBDF order indicator isolates changes from a constant offset" begin
+    f(u, p, t) = zero(u)
+    f!(du, u, p, t) = fill!(du, 0)
+    times = [1.0, 0.5, 0.4375, 0.25, 0.0625]
+    y(t) = [1.0e16, 1.0 + t^4]
+    for rhs in (f!, f)
+        integ = init(ODEProblem(rhs, y(1.0), (0.5, 1.5)), FBDF(); dt = 0.5)
+        cache = integ.cache
+        cache.ts_tmp[1:5] .= times
+        for i in 2:5
+            cache.u_history[i - 1] .= y(times[i])
+        end
+        indicator = rhs === f! ?
+            OrdinaryDiffEqBDF.estimate_terk!(integ, cache, 5, Val(5)) :
+            OrdinaryDiffEqBDF.estimate_terk(integ, cache, 5, Val(5), y(1.0))
+        @test indicator[1] == 0.0
+        @test indicator[2] ≈ 24 * 0.5^4 rtol = 1e-12
+    end
+end
+
 @testset "BDF history across adjacent time stops" begin
     stop = 1.0
     adjacent = prevfloat(stop)
